@@ -347,46 +347,78 @@ function mount(app) {
   });
 
   // Returns / exchanges recorded in Shopify (Return objects) that were not yet sent to Sandoog.
-  // Sandoog-created returns (restock after a Sandoog "Returned") and already-sent ones are filtered out; sent ones carry the tag sandoog-ret:<id>.
-  const RETURN_VARIANTS = [{ ex: true, note: true }, { ex: false, note: true }, { ex: false, note: false }];
-  function returnsQuery(f) {
-    return `query ($first: Int!, $q: String) {
-      orders(first: $first, sortKey: UPDATED_AT, reverse: true, query: $q) {
-        nodes {
-          id name tags email phone
-          currentTotalPriceSet { shopMoney { amount currencyCode } presentmentMoney { amount currencyCode } }
-          shippingAddress { name phone city province address1 address2 }
-          lineItems(first: 50) { nodes { title variantTitle sku quantity currentQuantity } }
-          returns(first: 10) { nodes { id name status
-            returnLineItems(first: 50) { nodes { ... on ReturnLineItem { quantity returnReason ${f.note ? 'returnReasonNote' : ''} customerNote fulfillmentLineItem { lineItem { title variantTitle sku } } } } }
-            ${f.ex ? 'exchangeLineItems(first: 50) { nodes { lineItem { title variantTitle sku quantity } } }' : ''}
-          } }
-        }
+  // Sandoog-created returns (restock after a Sandoog "Returned") are filtered out; sent ones carry the tag sandoog-ret:<id>.
+  // Shopify limits a single query to cost 1000, so: (1) cheap list of recently updated orders that have returns, (2) one detail query per order.
+  const RETURN_IDS_QUERY = `query ($first: Int!, $q: String) {
+    orders(first: $first, sortKey: UPDATED_AT, reverse: true, query: $q) {
+      nodes { id name returns(first: 1) { nodes { id } } }
+    }
+  }`;
+  const RETURN_FEATURES = [
+    { ex: true, vid: true, note: true },
+    { ex: true, vid: false, note: true },
+    { ex: false, vid: false, note: true },
+    { ex: false, vid: false, note: false },
+  ];
+  let returnFeatureIdx = 0;
+  function returnDetailQuery(f) {
+    return `query ($id: ID!) {
+      order(id: $id) {
+        id name tags email phone
+        currentTotalPriceSet { shopMoney { amount currencyCode } presentmentMoney { amount currencyCode } }
+        shippingAddress { name phone city province address1 address2 }
+        lineItems(first: 50) { nodes { title variantTitle sku quantity currentQuantity } }
+        returns(first: 10) { nodes { id name status
+          returnLineItems(first: 30) { nodes { ... on ReturnLineItem { quantity returnReason ${f.note ? 'returnReasonNote' : ''} customerNote fulfillmentLineItem { lineItem { title variantTitle sku } } } } }
+          ${f.ex ? 'exchangeLineItems(first: 30) { nodes { quantity ' + (f.vid ? 'variantId ' : '') + 'lineItem { title variantTitle sku quantity } } }' : ''}
+        } }
       }
     }`;
+  }
+  async function fetchReturnOrder(id) {
+    let lastErr = null;
+    for (let i = returnFeatureIdx; i < RETURN_FEATURES.length; i++) {
+      try {
+        const data = await shopify.graphql(returnDetailQuery(RETURN_FEATURES[i]), { id });
+        returnFeatureIdx = i;
+        return { order: data.order, feats: RETURN_FEATURES[i] };
+      } catch (e) {
+        lastErr = e;
+        logger.warn('Admin: returns detail query variant ' + i + ' failed: ' + String((e && e.message) || e).slice(0, 300));
+      }
+    }
+    throw lastErr;
   }
 
   app.get('/admin/api/shopify-returns', auth, async (_req, res) => {
     try {
-      const vars = { first: 100, q: `updated_at:>=${fromDate()}` };
-      let data = null;
-      let feats = null;
-      let lastErr = null;
-      for (const f of RETURN_VARIANTS) {
-        try {
-          data = await shopify.graphql(returnsQuery(f), vars);
-          feats = f;
-          break;
-        } catch (e) {
-          lastErr = e;
-          logger.warn('Admin: returns query variant failed ' + JSON.stringify(f) + ': ' + String((e && e.message) || e).slice(0, 300));
-        }
-      }
-      if (!data) throw lastErr;
+      const list = await shopify.graphql(RETURN_IDS_QUERY, { first: 100, q: `updated_at:>=${fromDate()}` });
+      const withReturns = list.orders.nodes.filter((o) => o.returns && o.returns.nodes && o.returns.nodes.length).slice(0, 20);
       const out = [];
-      for (const o of data.orders.nodes) {
-        const rets = (o.returns && o.returns.nodes) || [];
-        if (!rets.length) continue;
+      let exchangeSupported = true;
+      for (const stub of withReturns) {
+        const { order: o, feats } = await fetchReturnOrder(stub.id);
+        if (!o) continue;
+        if (!feats.ex) exchangeSupported = false;
+        // Exchange items that are not released yet have no line item; resolve their variants for SKU/title.
+        const vIds = new Set();
+        for (const r of (o.returns && o.returns.nodes) || []) {
+          for (const n of (r.exchangeLineItems && r.exchangeLineItems.nodes) || []) {
+            if (!n.lineItem && n.variantId) vIds.add(n.variantId);
+          }
+        }
+        const variants = {};
+        if (vIds.size) {
+          try {
+            const vd = await shopify.graphql(
+              'query ($ids: [ID!]!) { nodes(ids: $ids) { ... on ProductVariant { id sku title product { title } } } }',
+              { ids: Array.from(vIds) }
+            );
+            for (const v of vd.nodes || []) if (v && v.id) variants[v.id] = v;
+          } catch (e) {
+            logger.warn('Admin: could not resolve exchange variants: ' + String((e && e.message) || e).slice(0, 300));
+          }
+        }
         const tags = o.tags || [];
         const a = o.shippingAddress || {};
         const g = guessCity(a.city, a.province, a.address1, a.address2);
@@ -394,7 +426,7 @@ function mount(app) {
         const items = ((o.lineItems && o.lineItems.nodes) || [])
           .filter((l) => typeof l.currentQuantity !== 'number' || l.currentQuantity > 0)
           .map((l) => ({ title: l.title, variant: l.variantTitle || '', sku: l.sku || '', qty: typeof l.currentQuantity === 'number' ? l.currentQuantity : l.quantity }));
-        for (const r of rets) {
+        for (const r of (o.returns && o.returns.nodes) || []) {
           if (r.status === 'CANCELED' || r.status === 'DECLINED') continue;
           const rid = String(r.id).split('/').pop();
           const lines = ((r.returnLineItems && r.returnLineItems.nodes) || []).filter((n) => n && n.quantity != null);
@@ -407,8 +439,14 @@ function mount(app) {
             return { sku: x.sku || '', title: x.title || '', variant: x.variantTitle || '', qty: l.quantity, note: l.customerNote || '' };
           });
           const newItems = ((r.exchangeLineItems && r.exchangeLineItems.nodes) || []).map((n) => {
-            const x = n.lineItem || {};
-            return { sku: x.sku || '', title: x.title || '', variant: x.variantTitle || '', qty: x.quantity || 1 };
+            const x = n.lineItem || null;
+            const v = (!x && n.variantId && variants[n.variantId]) || null;
+            return {
+              sku: (x && x.sku) || (v && v.sku) || '',
+              title: (x && x.title) || (v && v.product && v.product.title) || '',
+              variant: (x && x.variantTitle) || (v && v.title) || '',
+              qty: n.quantity || (x && x.quantity) || 1,
+            };
           });
           out.push({
             rid, returnName: r.name || '', status: r.status, kind: newItems.length ? 'exchange' : 'return',
@@ -422,7 +460,7 @@ function mount(app) {
         }
       }
       res.set('Cache-Control', 'no-store');
-      return res.json({ ok: true, exchangeSupported: feats.ex, returns: out });
+      return res.json({ ok: true, exchangeSupported, returns: out });
     } catch (err) {
       logger.error('Admin: could not load Shopify returns', err.response ? err.response.data : err.message);
       return res.status(500).json({ ok: false, error: errText(err) });
