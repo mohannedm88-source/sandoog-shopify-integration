@@ -539,12 +539,15 @@ function mount(app) {
       orderPost.delivery.delivery_items = newItems.map((i, idx) => ({
         id: idx + 1, name: i.title || i.sku, description: 'SKU: ' + i.sku, quantity: i.qty,
       }));
+      // A refund to pay the customer on pickup is sent to Sandoog as a NEGATIVE amount: amount to collect minus refund.
+      const net = amount - refund;
       orderPost.payment = {
-        total_price: amount,
+        total_price: net,
         payment_charge_type: 'Customer',
         amount_include_delivery_charge: true,
-        lines: [{ type: 'Cash', value: amount, currency: 'IraqDinar', is_paid: amount === 0 }],
+        lines: [{ type: 'Cash', value: net, currency: 'IraqDinar', is_paid: net === 0 }],
       };
+      if (refund) orderPost.notes += ' - الصافي المرسل لصندوق: ' + net + ' د.ع (السالب = يُدفع للزبون)';
       if (newItems.length) {
         await resolveSandoogProductIds(orderPost, { line_items: newItems.map((i) => ({ sku: i.sku })) });
       }
