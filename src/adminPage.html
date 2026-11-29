@@ -377,12 +377,13 @@
         return el('div', {}, [el('div', { text: i.qty + ' × ' + i.title + (i.variant ? ' — ' + i.variant : '') }), el('span', { class: 'sku', text: i.sku || '(بدون SKU)' }), i.note ? el('div', { class: 'mute', text: i.note }) : null]);
       })));
     }
-    var btn = el('button', { class: 'send', text: r.sent ? 'تم الإرسال' : 'إرسال إلى صندوق' });
+    var btn = el('button', { class: 'send', text: r.sent ? 'تم الإرسال' : 'تعديل وإرسال إلى صندوق' });
     btn.disabled = r.sent;
     btn.addEventListener('click', function () {
       if (holder.firstChild) { holder.textContent = ''; return; }
       holder.appendChild(exchangePanel({ name: r.orderName, items: r.items, total: r.total }, { value: r.cityCode }, { value: r.region }, { value: r.phone }, { value: r.address }, function (done) { holder.textContent = ''; if (done) load(true); }, r));
     });
+    if (!r.sent) btn.click();
     var cols = [left, cust, lines('القطع المرجعة', r.takeBack), r.newItems.length ? lines('القطع البديلة (Shopify)', r.newItems) : el('div', { class: 'mute', text: r.kind === 'exchange' ? '' : 'لا قطع بديلة' }), el('div', {}, [btn])];
     return el('div', { class: 'order' }, cols.concat([holder]));
   }
