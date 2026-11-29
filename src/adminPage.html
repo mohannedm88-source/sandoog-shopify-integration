@@ -63,8 +63,8 @@
 </main>
 <script>
 (function () {
-  var state = { orders: [], cities: [], filter: 'pending' };
-  var TABS = [['pending', 'بانتظار الإرسال'], ['sent', 'تم الإرسال'], ['all', 'الكل']];
+  var state = { orders: [], cities: [], filter: 'pending', returns: [], retFilter: 'pending', retErr: '' };
+  var TABS = [['pending', 'بانتظار الإرسال'], ['sent', 'تم الإرسال'], ['all', 'الكل'], ['returns', 'استرجاع / استبدال (Shopify)']];
 
   function el(tag, props, kids) {
     var n = document.createElement(tag);
@@ -111,7 +111,7 @@
   function renderTabs() {
     var box = document.getElementById('tabs'); box.textContent = '';
     TABS.forEach(function (t) {
-      var count = state.orders.filter(function (o) { return t[0] === 'all' || o.status === t[0]; }).length;
+      var count = t[0] === 'returns' ? state.returns.filter(function (r) { return !r.sent; }).length : state.orders.filter(function (o) { return t[0] === 'all' || o.status === t[0]; }).length;
       box.appendChild(el('button', { class: 'tab' + (state.filter === t[0] ? ' active' : ''), text: t[1] + ' (' + count + ')',
         onclick: function () { state.filter = t[0]; render(); } }));
     });
@@ -184,7 +184,7 @@
       el('div', { class: 'row', style: 'margin-top:8px' }, [go, cancel]),
     ]);
   }
-  function exchangePanel(o, citySel0, region0, phone0, addr0, onDone) {
+  function exchangePanel(o, citySel0, region0, phone0, addr0, onDone, pre) {
     var kind = el('select', {}, [el('option', { value: 'exchange', text: 'تبديل' }), el('option', { value: 'return', text: 'استرجاع' })]);
     var back = o.items.map(function (i) {
       var cb = el('input', { type: 'checkbox' });
@@ -225,7 +225,7 @@
       if (!window.confirm('إنشاء طلب ' + (kind.value === 'exchange' ? 'تبديل' : 'استرجاع') + ' جديد في صندوق للطلب ' + o.name + '؟\nسيُحتسب له أجور توصيل جديدة.\nالمبلغ المطلوب من الزبون: ' + (Number(amount.value) || 0) + '\nالمبلغ المدفوع للزبون (مرتجع): ' + (Number(refund.value) || 0) + (memo.value.trim() ? '\nملاحظة: ' + memo.value.trim() : ''))) return;
       go.disabled = true; go.textContent = 'جارٍ الإرسال...';
       fetch('/admin/api/exchange', { method: 'POST', headers: { 'Content-Type': 'application/json' }, credentials: 'same-origin',
-        body: JSON.stringify({ name: o.name, kind: kind.value, takeBack: takeBack, newItems: newItems, amount: Number(amount.value) || 0, refund: Number(refund.value) || 0, note: memo.value.trim() || undefined, city: city.value, region: region.value, phone: phone.value, address: addr.value }) })
+        body: JSON.stringify({ name: o.name, kind: kind.value, takeBack: takeBack, newItems: newItems, amount: Number(amount.value) || 0, refund: Number(refund.value) || 0, note: memo.value.trim() || undefined, shopifyReturnId: pre ? pre.rid : undefined, city: city.value, region: region.value, phone: phone.value, address: addr.value }) })
         .then(function (r) { return r.json().catch(function () { return { ok: false, error: 'HTTP ' + r.status }; }); })
         .then(function (d) {
           if (d.ok) { banner('تم إنشاء ' + d.ref + ' في صندوق ' + (d.sandoogId || '') + (d.warning ? ' — ' + d.warning : ''), d.warning ? 'err' : 'okb'); onDone(true); }
@@ -233,6 +233,19 @@
         })
         .catch(function (e) { banner('خطأ في الاتصال: ' + e.message, 'err'); go.disabled = false; go.textContent = 'إنشاء الطلب في صندوق'; });
     });
+    if (pre) {
+      kind.value = pre.kind === 'exchange' ? 'exchange' : 'return';
+      back.forEach(function (b) {
+        var m = (pre.takeBack || []).filter(function (t) { return normS(t.sku) === normS(b.item.sku); })[0];
+        if (m) { b.cb.checked = true; b.q.value = String(Math.max(1, Math.min(m.qty, b.item.qty))); }
+      });
+      (pre.newItems || []).forEach(function (n, idx) {
+        if (idx > 0) addNew();
+        var r = newRows[newRows.length - 1];
+        r.sku.value = n.sku || ''; r.q.value = String(n.qty || 1);
+      });
+      sync();
+    }
     return el('div', { class: 'xpanel' }, [
       el('div', { style: 'font-weight:600', text: 'تبديل / استرجاع للطلب ' + o.name + ' (طلب جديد في صندوق مع أجور توصيل جديدة)' }),
       el('label', { text: 'النوع' }), kind,
@@ -338,9 +351,58 @@
     wrap.appendChild(holder);
     return wrap;
   }
+  function normS(s) { return String(s || '').replace(/\s+/g, '').toLowerCase(); }
+  function loadReturns() {
+    fetch('/admin/api/shopify-returns', { credentials: 'same-origin' })
+      .then(function (r) { return r.json().catch(function () { return { ok: false, error: 'HTTP ' + r.status }; }); })
+      .then(function (d) { state.returns = d.ok ? d.returns : []; state.retErr = d.ok ? '' : String(d.error || ''); render(); })
+      .catch(function (e) { state.retErr = e.message; render(); });
+  }
+  function retCard(r) {
+    var holder = el('div', { style: 'grid-column:1/-1' });
+    var kindAr = r.kind === 'exchange' ? 'استبدال' : 'استرجاع';
+    var left = el('div', {}, [
+      el('div', { class: 'num', text: r.orderName }),
+      el('div', { class: 'mute', text: 'Return ' + (r.returnName || r.rid) + ' · ' + r.status }),
+      el('div', { style: 'margin-top:8px' }, [el('span', { class: 'badge ' + (r.sent ? 'sent' : 'pending'), text: r.sent ? 'أُرسل لصندوق' : kindAr })]),
+    ]);
+    var cust = el('div', {}, [
+      el('div', { text: r.customer, style: 'font-weight:600' }),
+      el('div', { class: 'mute', text: r.phone }),
+      el('div', { class: 'mute', text: [r.city, r.province].filter(Boolean).join(' / ') }),
+      el('div', { class: 'mute', text: r.address }),
+    ]);
+    function lines(title, arr) {
+      return el('div', { class: 'items' }, [el('div', { style: 'font-weight:600', text: title })].concat(arr.map(function (i) {
+        return el('div', {}, [el('div', { text: i.qty + ' × ' + i.title + (i.variant ? ' — ' + i.variant : '') }), el('span', { class: 'sku', text: i.sku || '(بدون SKU)' }), i.note ? el('div', { class: 'mute', text: i.note }) : null]);
+      })));
+    }
+    var btn = el('button', { class: 'send', text: r.sent ? 'تم الإرسال' : 'إرسال إلى صندوق' });
+    btn.disabled = r.sent;
+    btn.addEventListener('click', function () {
+      if (holder.firstChild) { holder.textContent = ''; return; }
+      holder.appendChild(exchangePanel({ name: r.orderName, items: r.items, total: r.total }, { value: r.cityCode }, { value: r.region }, { value: r.phone }, { value: r.address }, function (done) { holder.textContent = ''; if (done) load(true); }, r));
+    });
+    var cols = [left, cust, lines('القطع المرجعة', r.takeBack), r.newItems.length ? lines('القطع البديلة (Shopify)', r.newItems) : el('div', { class: 'mute', text: r.kind === 'exchange' ? '' : 'لا قطع بديلة' }), el('div', {}, [btn])];
+    return el('div', { class: 'order' }, cols.concat([holder]));
+  }
+  function renderReturns(list) {
+    var wait = state.returns.filter(function (r) { return !r.sent; });
+    var done = state.returns.filter(function (r) { return r.sent; });
+    list.appendChild(el('div', { class: 'row', style: 'margin-bottom:10px' }, [
+      el('button', { class: 'tab' + (state.retFilter === 'pending' ? ' active' : ''), text: 'بانتظار الإرسال (' + wait.length + ')', onclick: function () { state.retFilter = 'pending'; render(); } }),
+      el('button', { class: 'tab' + (state.retFilter === 'sent' ? ' active' : ''), text: 'تم الإرسال (' + done.length + ')', onclick: function () { state.retFilter = 'sent'; render(); } }),
+      el('button', { text: 'تحديث المرتجعات', onclick: function () { loadReturns(); } }),
+    ]));
+    if (state.retErr) list.appendChild(el('div', { class: 'banner err', text: 'تعذر تحميل المرتجعات من Shopify: ' + state.retErr }));
+    var rows = state.retFilter === 'sent' ? done : wait;
+    if (!rows.length) { list.appendChild(el('div', { class: 'empty', text: 'لا توجد مرتجعات أو استبدالات في هذا القسم' })); return; }
+    rows.forEach(function (r) { list.appendChild(retCard(r)); });
+  }
   function render() {
     renderTabs();
     var list = document.getElementById('list'); list.textContent = '';
+    if (state.filter === 'returns') { renderReturns(list); return; }
     var rows = state.orders.filter(function (o) { return state.filter === 'all' || o.status === state.filter; });
     if (!rows.length) { list.appendChild(el('div', { class: 'empty', text: 'لا توجد طلبات في هذا القسم' })); return; }
     rows.forEach(function (o) { list.appendChild(card(o)); });
@@ -353,6 +415,7 @@
         if (!d.ok) { banner(d.error, 'err'); return; }
         if (!keepMsg) banner('');
         state.orders = d.orders; state.cities = d.cities; render();
+        loadReturns();
       })
       .catch(function (e) { banner('خطأ في الاتصال: ' + e.message, 'err'); });
   }
