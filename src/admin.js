@@ -346,6 +346,89 @@ function mount(app) {
     }
   });
 
+  // Returns / exchanges recorded in Shopify (Return objects) that were not yet sent to Sandoog.
+  // Sandoog-created returns (restock after a Sandoog "Returned") and already-sent ones are filtered out; sent ones carry the tag sandoog-ret:<id>.
+  const RETURN_VARIANTS = [{ ex: true, note: true }, { ex: false, note: true }, { ex: false, note: false }];
+  function returnsQuery(f) {
+    return `query ($first: Int!, $q: String) {
+      orders(first: $first, sortKey: UPDATED_AT, reverse: true, query: $q) {
+        nodes {
+          id name tags email phone
+          currentTotalPriceSet { shopMoney { amount currencyCode } presentmentMoney { amount currencyCode } }
+          shippingAddress { name phone city province address1 address2 }
+          lineItems(first: 50) { nodes { title variantTitle sku quantity currentQuantity } }
+          returns(first: 10) { nodes { id name status
+            returnLineItems(first: 50) { nodes { ... on ReturnLineItem { quantity returnReason ${f.note ? 'returnReasonNote' : ''} customerNote fulfillmentLineItem { lineItem { title variantTitle sku } } } } }
+            ${f.ex ? 'exchangeLineItems(first: 50) { nodes { lineItem { title variantTitle sku quantity } } }' : ''}
+          } }
+        }
+      }
+    }`;
+  }
+
+  app.get('/admin/api/shopify-returns', auth, async (_req, res) => {
+    try {
+      const vars = { first: 100, q: `updated_at:>=${fromDate()}` };
+      let data = null;
+      let feats = null;
+      let lastErr = null;
+      for (const f of RETURN_VARIANTS) {
+        try {
+          data = await shopify.graphql(returnsQuery(f), vars);
+          feats = f;
+          break;
+        } catch (e) {
+          lastErr = e;
+          logger.warn('Admin: returns query variant failed ' + JSON.stringify(f) + ': ' + String((e && e.message) || e).slice(0, 300));
+        }
+      }
+      if (!data) throw lastErr;
+      const out = [];
+      for (const o of data.orders.nodes) {
+        const rets = (o.returns && o.returns.nodes) || [];
+        if (!rets.length) continue;
+        const tags = o.tags || [];
+        const a = o.shippingAddress || {};
+        const g = guessCity(a.city, a.province, a.address1, a.address2);
+        const total = o.currentTotalPriceSet ? (o.currentTotalPriceSet.presentmentMoney || o.currentTotalPriceSet.shopMoney).amount : '';
+        const items = ((o.lineItems && o.lineItems.nodes) || [])
+          .filter((l) => typeof l.currentQuantity !== 'number' || l.currentQuantity > 0)
+          .map((l) => ({ title: l.title, variant: l.variantTitle || '', sku: l.sku || '', qty: typeof l.currentQuantity === 'number' ? l.currentQuantity : l.quantity }));
+        for (const r of rets) {
+          if (r.status === 'CANCELED' || r.status === 'DECLINED') continue;
+          const rid = String(r.id).split('/').pop();
+          const lines = ((r.returnLineItems && r.returnLineItems.nodes) || []).filter((n) => n && n.quantity != null);
+          if (!lines.length) continue;
+          if (lines.some((l) => /^Sandoog:/i.test(l.returnReasonNote || ''))) continue;
+          if (!feats.note && tags.includes('sandoog-returned')) continue;
+          const li = (x) => (x && x.lineItem) || {};
+          const takeBack = lines.map((l) => {
+            const x = li(l.fulfillmentLineItem);
+            return { sku: x.sku || '', title: x.title || '', variant: x.variantTitle || '', qty: l.quantity, note: l.customerNote || '' };
+          });
+          const newItems = ((r.exchangeLineItems && r.exchangeLineItems.nodes) || []).map((n) => {
+            const x = n.lineItem || {};
+            return { sku: x.sku || '', title: x.title || '', variant: x.variantTitle || '', qty: x.quantity || 1 };
+          });
+          out.push({
+            rid, returnName: r.name || '', status: r.status, kind: newItems.length ? 'exchange' : 'return',
+            sent: tags.includes('sandoog-ret:' + rid),
+            orderName: o.name, orderId: o.id,
+            customer: a.name || '', phone: a.phone || o.phone || '', city: a.city || '', province: a.province || '',
+            address: [a.address1, a.address2].filter(Boolean).join(', '),
+            cityCode: g.code, region: g.code ? (centers().includes(g.code) ? 'Center' : 'County') : 'County',
+            total, items, takeBack, newItems,
+          });
+        }
+      }
+      res.set('Cache-Control', 'no-store');
+      return res.json({ ok: true, exchangeSupported: feats.ex, returns: out });
+    } catch (err) {
+      logger.error('Admin: could not load Shopify returns', err.response ? err.response.data : err.message);
+      return res.status(500).json({ ok: false, error: errText(err) });
+    }
+  });
+
   // Exchange / return: create a NEW Sandoog order linked to the original one (own delivery fee).
   app.post('/admin/api/exchange', auth, json, async (req, res) => {
     const b = req.body || {};
@@ -437,7 +520,7 @@ function mount(app) {
       try {
         await shopify.graphql(
           'mutation ($id: ID!, $tags: [String!]!) { tagsAdd(id: $id, tags: $tags) { userErrors { field message } } }',
-          { id: node.id, tags: [kind === 'exchange' ? 'sandoog-exchange' : 'sandoog-return'] }
+          { id: node.id, tags: [kind === 'exchange' ? 'sandoog-exchange' : 'sandoog-return'].concat(/^\d+$/.test(String(b.shopifyReturnId || '')) ? ['sandoog-ret:' + b.shopifyReturnId] : []) }
         );
         const line = `[Sandoog] ${new Date().toISOString()} ${kind} order ${ref} created ${sidText}${refund ? ' | refund to customer: ' + refund : ''}${extraNote ? ' | ملاحظة: ' + extraNote : ''}`.trim();
         await shopify.graphql(
