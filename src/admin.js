@@ -94,8 +94,8 @@ function statusOf(o) {
   return { status: 'pending', sandoogStatus: '' };
 }
 
-const ORDERS_QUERY = `query ($first: Int!, $q: String) {
-  orders(first: $first, sortKey: CREATED_AT, reverse: true, query: $q) {
+const ORDERS_QUERY = `query ($first: Int!, $q: String, $after: String) {
+  orders(first: $first, after: $after, sortKey: CREATED_AT, reverse: true, query: $q) {
     nodes {
       id name createdAt cancelledAt tags note
       email phone paymentGatewayNames displayFulfillmentStatus
@@ -104,6 +104,7 @@ const ORDERS_QUERY = `query ($first: Int!, $q: String) {
       shippingAddress { name phone city province address1 address2 }
       lineItems(first: 30) { nodes { title variantTitle sku quantity currentQuantity } }
     }
+    pageInfo { hasNextPage endCursor }
   }
 }`;
 
@@ -197,12 +198,30 @@ function mount(app) {
     res.type('html').send(fs.readFileSync(PAGE_PATH, 'utf8'));
   });
 
-  app.get('/admin/api/orders', auth, async (_req, res) => {
+  app.get('/admin/api/orders', auth, async (req, res) => {
     try {
-      const q = `created_at:>=${fromDate()}`;
-      const data = await shopify.graphql(ORDERS_QUERY, { first: 100, q });
+      const search = String(req.query.search || '').trim().slice(0, 40);
+      const after = String(req.query.after || '').trim() || null;
       res.set('Cache-Control', 'no-store');
-      res.json({ ok: true, cities: CITIES, from: fromDate(), orders: data.orders.nodes.map(shape) });
+      if (search) {
+        // Look an order up by its number (e.g. 1909 or Q1909), even if it is older than the newest 100.
+        const digits = search.replace(/\D/g, '');
+        const tries = [];
+        if (/[^\d]/.test(search) && !/\s/.test(search)) tries.push('name:' + search);
+        if (digits) tries.push('name:Q' + digits, 'name:#' + digits, 'name:' + digits, digits);
+        else tries.push(search);
+        let found = [];
+        for (const q of tries) {
+          const data = await shopify.graphql(ORDERS_QUERY, { first: 20, q, after: null });
+          found = data.orders.nodes.filter((o) => !digits || String(o.name || '').replace(/\D/g, '') === digits);
+          if (found.length) break;
+        }
+        return res.json({ ok: true, cities: CITIES, from: fromDate(), search, orders: found.map(shape), hasMore: false, cursor: null });
+      }
+      const q = `created_at:>=${fromDate()}`;
+      const data = await shopify.graphql(ORDERS_QUERY, { first: 100, q, after });
+      const pi = data.orders.pageInfo || {};
+      res.json({ ok: true, cities: CITIES, from: fromDate(), orders: data.orders.nodes.map(shape), hasMore: !!pi.hasNextPage, cursor: pi.endCursor || null });
     } catch (err) {
       logger.error('Admin: could not load Shopify orders', err.response ? err.response.data : err.message);
       res.status(500).json({ ok: false, error: 'Could not read orders from Shopify: ' + errText(err) });
