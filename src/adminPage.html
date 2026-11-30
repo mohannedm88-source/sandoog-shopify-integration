@@ -50,6 +50,7 @@
 <header>
   <h1>Sandoog Integration — مراجعة الطلبات</h1>
   <div class="tabs" id="tabs"></div>
+  <form id="searchForm" style="display:flex;gap:6px;align-items:center;margin:0"><input id="searchBox" type="text" inputmode="numeric" placeholder="ابحث برقم الطلب (مثلاً 1909)" style="width:200px"><button type="submit">بحث</button><button type="button" id="searchClear" style="display:none">مسح البحث</button></form>
   <button id="refresh">تحديث</button>
   <button id="fulfillAll" title="يحوّل الطلبات المرسلة لصندوق والتي ما زالت Unfulfilled إلى Fulfilled">تحويل المرسَل إلى Fulfilled</button>
   <button id="paidAll" title="يضع Paid للطلبات التي حالتها Complete في صندوق وما زالت Pending في Shopify">تحويل المكتمل إلى Paid</button>
@@ -63,7 +64,7 @@
 </main>
 <script>
 (function () {
-  var state = { orders: [], cities: [], filter: 'pending', returns: [], retFilter: 'pending', retErr: '' };
+  var state = { orders: [], cities: [], filter: 'pending', returns: [], retFilter: 'pending', retErr: '', search: '', hasMore: false, cursor: null };
   var TABS = [['pending', 'بانتظار الإرسال'], ['sent', 'تم الإرسال'], ['all', 'الكل'], ['returns', 'استرجاع / استبدال (Shopify)']];
 
   function el(tag, props, kids) {
@@ -407,20 +408,46 @@
     var rows = state.orders.filter(function (o) { return state.filter === 'all' || o.status === state.filter; });
     if (!rows.length) { list.appendChild(el('div', { class: 'empty', text: 'لا توجد طلبات في هذا القسم' })); return; }
     rows.forEach(function (o) { list.appendChild(card(o)); });
+    if (state.hasMore && !state.search) {
+      var more = el('button', { text: 'عرض طلبات أقدم', style: 'grid-column:1/-1;margin:10px 0' });
+      more.addEventListener('click', function () {
+        more.disabled = true; more.textContent = 'جارٍ التحميل...';
+        fetch('/admin/api/orders?after=' + encodeURIComponent(state.cursor), { credentials: 'same-origin' })
+          .then(function (r) { return r.json().catch(function () { return { ok: false, error: 'HTTP ' + r.status }; }); })
+          .then(function (d) {
+            if (!d.ok) { banner(d.error, 'err'); more.disabled = false; more.textContent = 'عرض طلبات أقدم'; return; }
+            state.orders = state.orders.concat(d.orders); state.hasMore = !!d.hasMore; state.cursor = d.cursor; render();
+          })
+          .catch(function (e) { banner('خطأ في الاتصال: ' + e.message, 'err'); more.disabled = false; more.textContent = 'عرض طلبات أقدم'; });
+      });
+      list.appendChild(more);
+    }
   }
   function load(keepMsg) {
-    if (!keepMsg) banner('جارٍ التحميل...');
-    fetch('/admin/api/orders', { credentials: 'same-origin' })
+    if (!keepMsg) banner(state.search ? 'جارٍ البحث...' : 'جارٍ التحميل...');
+    fetch('/admin/api/orders' + (state.search ? '?search=' + encodeURIComponent(state.search) : ''), { credentials: 'same-origin' })
       .then(function (r) { return r.json().catch(function () { return { ok: false, error: 'HTTP ' + r.status }; }); })
       .then(function (d) {
         if (!d.ok) { banner(d.error, 'err'); return; }
         if (!keepMsg) banner('');
-        state.orders = d.orders; state.cities = d.cities; render();
+        state.orders = d.orders; state.cities = d.cities; state.hasMore = !!d.hasMore; state.cursor = d.cursor || null;
+        if (state.search) { state.filter = 'all'; banner(d.orders.length ? 'نتيجة البحث عن: ' + state.search : 'ما لقيت طلب بهالرقم: ' + state.search, d.orders.length ? 'okb' : 'err'); }
+        render();
         loadReturns();
       })
       .catch(function (e) { banner('خطأ في الاتصال: ' + e.message, 'err'); });
   }
   document.getElementById('refresh').addEventListener('click', function () { load(false); });
+  document.getElementById('searchForm').addEventListener('submit', function (ev) {
+    ev.preventDefault();
+    state.search = document.getElementById('searchBox').value.trim();
+    document.getElementById('searchClear').style.display = state.search ? '' : 'none';
+    load(false);
+  });
+  document.getElementById('searchClear').addEventListener('click', function () {
+    state.search = ''; document.getElementById('searchBox').value = '';
+    this.style.display = 'none'; state.filter = 'pending'; load(false);
+  });
   document.getElementById('fulfillAll').addEventListener('click', function () {
     if (!window.confirm('تحويل كل الطلبات المرسلة لصندوق (والتي ما زالت Unfulfilled) إلى Fulfilled في Shopify؟ بدون إرسال إيميل للزبائن.')) return;
     banner('جارٍ التحويل...');
