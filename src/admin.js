@@ -167,6 +167,20 @@ async function fulfillSentOrder(orderGid, orderName) {
   return { ok: true };
 }
 
+// Show a Sandoog order reference as the tracking number of the newest Shopify fulfillment (no customer email).
+async function setTrackingNumber(orderGid, number) {
+  const d = await shopify.graphql('query ($id: ID!) { order(id: $id) { fulfillments(first: 10) { id status } } }', { id: orderGid });
+  const list = ((d.order && d.order.fulfillments) || []).filter((f) => f.status !== 'CANCELLED' && f.status !== 'ERROR');
+  if (!list.length) return { ok: false, error: 'no fulfillment' };
+  const r = await shopify.graphql(
+    'mutation ($id: ID!, $info: FulfillmentTrackingInput!) { fulfillmentTrackingInfoUpdate(fulfillmentId: $id, trackingInfoInput: $info, notifyCustomer: false) { fulfillment { id } userErrors { field message } } }',
+    { id: list[list.length - 1].id, info: { number, company: 'Sandoog' } }
+  );
+  const errs = r.fulfillmentTrackingInfoUpdate.userErrors || [];
+  if (errs.length) throw new Error(errs.map((e) => e.message).join('; '));
+  return { ok: true };
+}
+
 const sending = new Set();
 
 // Shopify order edits: use the current quantity and drop removed lines.
@@ -729,6 +743,14 @@ function mount(app) {
       } catch (tagErr) {
         logger.error('Resend order ' + ref + ' was created in Sandoog but tagging the Shopify order failed', tagErr.message);
         warnings.push('أُنشئ الطلب في صندوق لكن تعذر وسم الطلب الأصلي في Shopify - لا تعد الإنشاء');
+      }
+      // Link the Shopify order to the new Sandoog order: its reference becomes the tracking number
+      // (status updates of <order>-RS arrive through the webhook and are mirrored on the order's tags).
+      try {
+        await setTrackingNumber(node.id, ref);
+      } catch (trErr) {
+        logger.warn('Resend order ' + ref + ': could not set the tracking number on the Shopify fulfillment', trErr.message);
+        warnings.push('تعذر تحديث رقم التتبع في Shopify (' + ref + ') - الربط بالحالة يعمل تلقائياً');
       }
       return res.json({ ok: true, ref, sandoogId: sidText, warning: warnings.join(' — ') || undefined });
     } catch (err) {
