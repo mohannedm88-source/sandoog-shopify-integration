@@ -218,6 +218,7 @@ async function syncSandoogStatus(order, eventType, extraNoteLine, opts = {}) {
                             );
         }
 
+  if (opts.noNote) return newTags;
   const line = `[${label}] ${new Date().toISOString()} ${eventType}${extraNoteLine ? ' — ' + extraNoteLine : ''}`;
         const note = order.note ? `${order.note}\n${line}` : line;
         await graphql(
