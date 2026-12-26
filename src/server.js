@@ -129,7 +129,13 @@ app.post(
                       : undefined;
 
             if (exm) {
-                      await shopify.syncSandoogStatus(order, eventType, driverNote, { prefix: 'sandoog-ex:', label: 'Sandoog ' + externalReference });
+                      if (/^RS$/i.test(exm[2])) {
+                                // A resent order (-RS) is now the live delivery of this Shopify order: mirror its status on the main sandoog: tag too.
+                                const mainTags = await shopify.syncSandoogStatus(order, eventType, driverNote, { label: 'Sandoog ' + externalReference });
+                                await shopify.syncSandoogStatus(Object.assign({}, order, { tags: mainTags }), eventType, undefined, { prefix: 'sandoog-ex:', noNote: true });
+                      } else {
+                                await shopify.syncSandoogStatus(order, eventType, driverNote, { prefix: 'sandoog-ex:', label: 'Sandoog ' + externalReference });
+                      }
                       // A resent order (-RS) carries the original order's money: when it is collected, mark the original paid.
                       if (/^RS$/i.test(exm[2]) && (eventType === 'Complete' || require('./shopifyPayments').isBalanceUpdated(eventType))) {
                                 try {
